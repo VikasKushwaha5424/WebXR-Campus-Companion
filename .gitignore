@@ -1,0 +1,31 @@
+# ==========================================
+# --- OS Generated Files ---
+# ==========================================
+.DS_Store
+ehthumbs.db
+Thumbs.db
+
+# ==========================================
+# --- Python Backend ---
+# ==========================================
+backend/venv/
+backend/env/
+backend/__pycache__/
+backend/**/*.pyc
+backend/.env
+backend/.pytest_cache/
+backend/.mypy_cache/
+
+# ==========================================
+# --- React Web UI ---
+# ==========================================
+web-ui/node_modules/
+web-ui/dist/
+web-ui/build/
+
+# ==========================================
+# --- IDE ---
+# ==========================================
+.vscode/*
+!.vscode/extensions.json
+.idea
