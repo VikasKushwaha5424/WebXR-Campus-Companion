@@ -9,16 +9,19 @@ import CampusMap from './components/CampusMap';
 import RoutePanel from './components/RoutePanel';
 import SettingsPanel from './components/SettingsPanel';
 import ETAOverlay from './components/ETAOverlay';
-import ClassStatus from './components/ClassStatus';
 import FloorPlanView from './components/FloorPlanView';
 import PermissionsModal from './components/PermissionsModal';
 import ErrorBoundary from './components/ErrorBoundary';
+import CameraBackground from './components/CameraBackground';
+import ARCanvas from './components/ARCanvas';
+import EnterARButton from './components/EnterARButton';
 import { runOfflineAStar } from './utils/pathfinding';
-import useTimetable from './hooks/useTimetable';
 import useGeolocation from './hooks/useGeolocation';
 import useRouteRecalculation from './hooks/useRouteRecalculation';
 import { haversine } from './hooks/useRouteRecalculation';
-import { API_BASE, CAMPUS_LOCATIONS as INITIAL_LOCATIONS, CAMPUS_POI as INITIAL_POI } from './data/config';
+import useARPermissions from './hooks/useARPermissions';
+import useARMode from './hooks/useARMode';
+import { API_BASE, CAMPUS_POI as INITIAL_POI } from './data/config';
 import { hasFloorPlan } from './data/floorplans';
 import './App.css';
 
@@ -41,18 +44,26 @@ function App() {
   const [currentRoute, setCurrentRoute] = useState(null);
   const [routeStatus, setRouteStatus] = useState('idle');
   const [routeDistance, setRouteDistance] = useState(0);
-  const [routeSteps, setRouteSteps] = useState([]);
   const [routeFilters, setRouteFilters] = useState({ noStairs: false, wheelchair: false, noKeycard: false });
   const [settingsVisible, setSettingsVisible] = useState(false);
   const [routePanelOpen, setRoutePanelOpen] = useState(false);
   const [isRecalculating, setIsRecalculating] = useState(false);
 
+  // --- AR Mode state ---
+  const [arMode, setArMode] = useState(false);
+  const [arErrorToast, setArErrorToast] = useState(null);
+  const [cameraReady, setCameraReady] = useState(false); // Fix #6: gate ARCanvas on camera readiness
+  const arErrorTimerRef = useRef(null);
+  const arArrivalTimerRef = useRef(null); // Fix #11: delayed AR exit
+  const {
+    cameraStream,
+    error: arPermError, requestPermissions: requestARPermissions, revokePermissions: revokeARPermissions,
+  } = useARPermissions();
+
   const gpsLocatedRef = useRef(false);
   const recoveredRef = useRef(false);
 
-  const timetable = useTimetable();
-  const { currentClass, nextClass, minsToNext, autoDestination } = timetable;
-  const { latitude, longitude, permissionDenied } = useGeolocation();
+  const { latitude, longitude, heading: gpsHeading, permissionDenied } = useGeolocation(); // Fix #10: extract GPS heading
   const currentCoords = useMemo(() => ({ latitude, longitude }), [latitude, longitude]);
 
   // Bug #6: Wire GPS permission denial to the UI banner
@@ -115,7 +126,6 @@ function App() {
       if (data.path?.length >= 1) {
         setCurrentRoute(data.path);
         setRouteDistance(data.distance || 0);
-        setRouteSteps(data.steps || []);
         setRouteStatus('active');
         setMapVisible(true);
         setRouteErrorToast(null);
@@ -135,10 +145,9 @@ function App() {
              const offlineGraph = JSON.parse(offlineGraphStr);
              const result = runOfflineAStar(fromNode, toNode, offlineGraph.nodes, offlineGraph.adj);
              if (result && result.path?.length >= 1) {
-                setCurrentRoute(result.path);
-                setRouteDistance(result.distance || 0);
-                setRouteSteps(result.steps || []);
-                setRouteStatus('active');
+                 setCurrentRoute(result.path);
+                 setRouteDistance(result.distance || 0);
+                 setRouteStatus('active');
                 setMapVisible(true);
                 setRouteErrorToast(null);
                 return result;
@@ -268,7 +277,6 @@ function App() {
           setDestination(state.destination);
           setCurrentRoute(state.currentRoute);
           setRouteDistance(state.routeDistance);
-          setRouteSteps(state.routeSteps);
           setRouteStatus('active');
           setMapVisible(true);
         } else {
@@ -279,18 +287,6 @@ function App() {
       // Corrupted localStorage entry; ignore
     }
   }, []);
-
-  // 🛑 DISABLED: Timetable auto-routing — mock data sends routes to
-  // destinations that may not exist in map.geojson, hijacking manual navigation.
-  // Re-enable once real timetable data is connected.
-  /*
-  useEffect(() => {
-    if (!autoDestination || routeStatus !== 'idle') return;
-    setDestination(autoDestination);
-    setMapVisible(true);
-    requestRoute(location || '', autoDestination);
-  }, [autoDestination, location, routeStatus, requestRoute]);
-  */
 
   const handleSendText = useCallback(async (text) => {
     if (!text?.trim()) return;
@@ -395,7 +391,6 @@ function App() {
                   setCurrentRoute(pathData);
                   setDestination(data.route.to);
                   setRouteDistance(data.route.distance || 0);
-                  setRouteSteps(data.route.steps || []);
                   setRouteStatus('active');
                   setMapVisible(true);
                 }
@@ -454,36 +449,40 @@ function App() {
   }, [handleSendText]);
 
   const handleCancelRoute = useCallback(() => {
+    clearTimeout(arArrivalTimerRef.current); // Fix #11: cancel any pending arrival delay
     setCurrentRoute(null);
     setRouteDistance(0);
-    setRouteSteps([]);
     setRouteStatus('idle');
     setDestination(null);
-    try { localStorage.removeItem('maya_nav_state'); } catch { /* localStorage unavailable */ }
-  }, []);
-
-  const handleCalibrateCompass = useCallback(async () => {
-    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
-      try {
-        const permission = await DeviceOrientationEvent.requestPermission();
-        if (permission === 'granted') {
-          alert('Compass calibrated successfully!');
-        } else {
-          alert('Compass access denied.');
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    } else {
-      alert('Calibration not needed or unsupported on this device.');
+    // Auto-exit AR when route is cancelled
+    if (arMode) {
+      setArMode(false);
+      setCameraReady(false);
+      revokeARPermissions();
     }
-  }, []);
+    try { localStorage.removeItem('maya_nav_state'); } catch { /* localStorage unavailable */ }
+  }, [arMode, revokeARPermissions]);
 
-  const handleClassNavigate = useCallback((locId) => {
-    setDestination(locId);
-    setMapVisible(true);
-    requestRoute(location || '', locId);
-  }, [location, requestRoute]);
+  // Fix #11: AR-specific arrival handler — shows ArrivalRings for 2.5s before exiting
+  const handleARRouteComplete = useCallback(() => {
+    // Play success chime immediately
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.frequency.setValueAtTime(523, ctx.currentTime);
+      osc.frequency.setValueAtTime(659, ctx.currentTime + 0.15);
+      osc.frequency.setValueAtTime(784, ctx.currentTime + 0.3);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.8);
+      osc.start(ctx.currentTime); osc.stop(ctx.currentTime + 0.8);
+    } catch(e) { /* audio not supported */ }
+    const msg = { id: Date.now(), sender: 'ai', text: "🎉 You've reached your destination!", npc: 'maya' };
+    setChatHistory(prev => [...prev, msg]);
+    // Delay AR exit so ArrivalRings animation plays
+    arArrivalTimerRef.current = setTimeout(() => handleCancelRoute(), 2500);
+  }, [handleCancelRoute]);
 
   const recalcTimeoutRef = useRef(null);
 
@@ -505,7 +504,7 @@ function App() {
     const result = await requestRoute(location || '', destination);
     if (result) {
       setRouteStatus('active');
-      const state = { destination, currentRoute: result.path, routeDistance: result.distance, routeSteps: result.steps, routeStatus: 'active', timestamp: Date.now() };
+      const state = { destination, currentRoute: result.path, routeDistance: result.distance, routeStatus: 'active', timestamp: Date.now() };
       try { localStorage.setItem('maya_nav_state', JSON.stringify(state)); } catch { /* localStorage unavailable */ }
     }
   }, [location, destination, requestRoute]);
@@ -517,8 +516,43 @@ function App() {
     onRecalculate: handleRecalculate,
   });
 
+  // --- AR Mode toggle ---
+  const toggleAR = useCallback(async () => {
+    if (arMode) {
+      setArMode(false);
+      revokeARPermissions();
+      return;
+    }
+    try {
+      const { success } = await requestARPermissions();
+      if (success) {
+        setArMode(true);
+        setArErrorToast(null);
+      } else {
+        setArErrorToast('Camera unavailable, staying in 2D view');
+        clearTimeout(arErrorTimerRef.current);
+        arErrorTimerRef.current = setTimeout(() => setArErrorToast(null), 4000);
+      }
+    } catch (err) {
+      setArMode(false);
+      setArErrorToast('Camera unavailable, staying in 2D view');
+      clearTimeout(arErrorTimerRef.current);
+      arErrorTimerRef.current = setTimeout(() => setArErrorToast(null), 4000);
+    }
+  }, [arMode, requestARPermissions, revokeARPermissions]);
+
+  // Sensor fusion for AR arrow
+  const { arrowAngle, distanceToWaypoint, waypointIndex, isLastWaypoint, turnLabel } = useARMode({
+    currentCoords,
+    currentRoute,
+    gpsHeading, // Fix #10: compass fallback
+    onRouteComplete: handleARRouteComplete, // Fix #11: delayed AR exit
+  });
+
   // Item 6: "You Have Arrived" — auto-cancel route when within 10m of destination
+  // Skipped in AR mode — useARMode's onRouteComplete handles arrival instead
   useEffect(() => {
+    if (arMode) return; // Fix #2: avoid dual arrival handling
     if (routeStatus !== 'active' || !currentCoords?.latitude || !currentRoute || currentRoute.length < 2) return;
     const dest = currentRoute[currentRoute.length - 1];
     if (!dest?.lat || !dest?.lng) return;
@@ -542,14 +576,14 @@ function App() {
       const msg = { id: Date.now(), sender: 'ai', text: "🎉 You've reached your destination!", npc: 'maya' };
       setChatHistory(prev => [...prev, msg]);
     }
-  }, [currentCoords, currentRoute, routeStatus, handleCancelRoute]);
+  }, [currentCoords, currentRoute, routeStatus, handleCancelRoute, arMode]);
 
   useEffect(() => {
     if (routeStatus === 'active' && destination && currentRoute) {
-      const state = { destination, currentRoute, routeDistance, routeSteps, routeStatus, timestamp: Date.now() };
+      const state = { destination, currentRoute, routeDistance, routeStatus, timestamp: Date.now() };
       try { localStorage.setItem('maya_nav_state', JSON.stringify(state)); } catch { /* localStorage unavailable */ }
     }
-  }, [routeStatus, destination, currentRoute, routeDistance, routeSteps]);
+  }, [routeStatus, destination, currentRoute, routeDistance]);
 
   const currentLocName = campusLocations.find((l) => l.id === location)?.name || (location ? location.replace(/_/g, ' ') : '');
 
@@ -577,27 +611,39 @@ function App() {
         </select>
 
         <div className="hud-actions">
-          <button className="hud-btn" onClick={() => setRoutePanelOpen(v => !v)} title="Plan a route">🗺️</button>
+          {!arMode && (
+            <button className="hud-btn" onClick={() => setRoutePanelOpen(v => !v)} title="Plan a route">🗺️</button>
+          )}
 
           {routeStatus !== 'idle' && (
-            <button className="hud-btn cancel-nav" onClick={handleCancelRoute} title="Cancel navigation">✕</button>
+            <>
+              <EnterARButton
+                arMode={arMode}
+                onToggle={toggleAR}
+                disabled={arPermError != null && !arMode}
+                disabledTip={arPermError || ''}
+              />
+              <button className="hud-btn cancel-nav" onClick={handleCancelRoute} title="Cancel navigation">✕</button>
+            </>
           )}
 
-          <button className="hud-btn" onClick={handleCalibrateCompass} title="Calibrate Compass">🧭</button>
+          {!arMode && (
+            <>
+              {hasFloorPlan(location) && (
+                <button
+                  className={`hud-btn ${showFloorPlan ? 'active' : ''}`}
+                  onClick={() => setShowFloorPlan((v) => !v)}
+                  title="Floor plan"
+                >🏛️</button>
+              )}
 
-          {hasFloorPlan(location) && (
-            <button
-              className={`hud-btn ${showFloorPlan ? 'active' : ''}`}
-              onClick={() => setShowFloorPlan((v) => !v)}
-              title="Floor plan"
-            >🏛️</button>
+              <button
+                className={`hud-btn ${settingsVisible ? 'active' : ''}`}
+                onClick={() => setSettingsVisible((v) => !v)}
+                title="Route preferences"
+              >♿</button>
+            </>
           )}
-
-          <button
-            className={`hud-btn ${settingsVisible ? 'active' : ''}`}
-            onClick={() => setSettingsVisible((v) => !v)}
-            title="Route preferences"
-          >♿</button>
         </div>
 
         {isRecalculating && (
@@ -613,6 +659,12 @@ function App() {
           </div>
         )}
 
+        {arErrorToast && (
+          <div className="recalc-toast" style={{ background: '#d32f2f' }}>
+            📷 {arErrorToast}
+          </div>
+        )}
+
         {routePanelOpen && (
           <RoutePanel
             from={location}
@@ -625,23 +677,51 @@ function App() {
         )}
       </div>
 
-      <ErrorBoundary>
-        <CampusMap
-          currentId={location}
-          destinationId={destination}
-          locations={campusLocations}
-          pois={campusPoi}
-          currentRoute={currentRoute}
-          currentCoords={currentCoords}
-          filters={routeFilters}
-        />
-      </ErrorBoundary>
+      {arMode ? (
+        <>
+          <CameraBackground stream={cameraStream} visible={arMode} onReady={setCameraReady} />
+          {cameraReady && (
+            <ARCanvas
+              arrowAngle={arrowAngle}
+              distanceToWaypoint={distanceToWaypoint}
+              isFinalWaypoint={isLastWaypoint}
+            />
+          )}
+          {distanceToWaypoint != null && (
+            <div className="ar-distance-badge">
+              <span className="ar-badge-dist">{Math.round(distanceToWaypoint)} m</span>
+              {currentRoute && (
+                <span className="ar-badge-step-count">
+                  Step {Math.min((waypointIndex ?? 0) + 1, currentRoute.length)} of {currentRoute.length}
+                </span>
+              )}
+              {turnLabel && !turnLabel.startsWith('n_') && (
+                <span className="ar-badge-step-text">Towards {turnLabel}</span>
+              )}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <ErrorBoundary>
+            <CampusMap
+              currentId={location}
+              destinationId={destination}
+              locations={campusLocations}
+              pois={campusPoi}
+              currentRoute={currentRoute}
+              currentCoords={currentCoords}
+              filters={routeFilters}
+            />
+          </ErrorBoundary>
 
-      <FloorPlanView
-        locationId={location}
-        visible={showFloorPlan}
-        onClose={() => setShowFloorPlan(false)}
-      />
+          <FloorPlanView
+            locationId={location}
+            visible={showFloorPlan}
+            onClose={() => setShowFloorPlan(false)}
+          />
+        </>
+      )}
 
       {routeStatus === 'active' && (
         <ETAOverlay
@@ -660,18 +740,6 @@ function App() {
       />
 
       <HoldToTalk onVoiceResult={handleVoiceResult} />
-
-      {/* 🛑 DISABLED: Mock timetable class banner — re-enable with real data
-      {currentClass && (
-        <ClassStatus
-          currentClass={currentClass}
-          nextClass={nextClass}
-          minsToNext={minsToNext}
-          onNavigate={handleClassNavigate}
-          onDismiss={() => {}}
-        />
-      )}
-      */}
 
       {settingsVisible && (
         <SettingsPanel
